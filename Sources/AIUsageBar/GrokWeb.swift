@@ -5,7 +5,23 @@ import WebKit
 /// 로그인은 사용자가 직접 하며 쿠키는 이 앱의 WebKit 저장소에만 남는다.
 @MainActor
 final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
-    static let shared = GrokWeb()
+    private static var instance: GrokWeb?
+    static var isInitialized: Bool { instance != nil }
+    static var shared: GrokWeb {
+        if let instance { return instance }
+        let created = GrokWeb()
+        instance = created
+        return created
+    }
+
+    static func suspendIfLoaded() {
+        instance?.suspend()
+    }
+
+    static func currentUsage() -> ProviderUsage {
+        if let instance { return instance.usage() }
+        return makeUsage(windows: [:], lastData: nil, resetAt: GrokTimer.resetAt, needsLogin: true)
+    }
 
     private let webView: WKWebView
     private var loginWindow: NSWindow?
@@ -34,6 +50,13 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
         else { webView.load(URLRequest(url: URL(string: "https://grok.com/")!)) }
     }
 
+    func suspend() {
+        webView.stopLoading()
+        if loginWindow?.isVisible != true {
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+        }
+    }
+
     func showLogin() {
         if loginWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 760),
@@ -51,18 +74,22 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
     }
 
     func usage() -> ProviderUsage {
-        // Grok 앱 · Grok Build · Cursor가 같은 주간 한도를 쓴다(X Subscription 통합 요금제).
-        var u = ProviderUsage(name: "Grok · Cursor" + (CursorPlan.unifiedTier().map { " (\($0))" } ?? ""), short: "X")
+        Self.makeUsage(windows: windows, lastData: lastData, resetAt: GrokTimer.resetAt, needsLogin: needsLogin)
+    }
+
+    static func makeUsage(windows: [String: UsageWindow], lastData: Date?, resetAt: Date?, needsLogin: Bool) -> ProviderUsage {
+        // Grok 앱과 Grok Build가 같은 주간 한도를 공유한다.
+        var u = ProviderUsage(name: ServiceID.grok.title, short: ServiceID.grok.short)
         let fresh = lastData.map { Date().timeIntervalSince($0) < 3_600 } ?? false
         if fresh, !windows.isEmpty {
             u.windows = windows.keys.sorted().compactMap { windows[$0] }
-            u.extras = ["Grok · Grok Build · Cursor 공유 한도"]
+            u.extras = ["Grok 앱 · Grok Build 공유 한도"]
             u.fetchedAt = lastData
-        } else if let r = GrokTimer.resetAt {
+        } else if let r = resetAt {
             u.windows = [UsageWindow(label: "한도 도달", usedPercent: 100, resetsAt: r)]
             u.extras = ["수동 타이머"]
         } else if needsLogin || lastData == nil {
-            u.error = "Grok 연결 필요 — 메뉴/위젯 우클릭 ‘Grok · Cursor 로그인…’"
+            u.error = "Grok 연결 필요 — 메뉴/위젯 우클릭 ‘Grok 로그인…’"
         } else {
             u.error = "사용량 응답을 해석하지 못함"
         }

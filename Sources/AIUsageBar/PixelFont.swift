@@ -17,6 +17,8 @@ enum PixelFont {
         "9": ["111", "101", "111", "001", "111"],
         "%": ["101", "001", "010", "100", "101"],
         "-": ["000", "000", "111", "000", "000"],
+        "A": ["010", "101", "111", "101", "101"],
+        "I": ["111", "010", "010", "010", "111"],
         "C": ["111", "100", "100", "100", "111"],
         "G": ["111", "100", "101", "101", "111"],
         "X": ["101", "101", "010", "101", "101"],
@@ -73,8 +75,9 @@ enum PixelFont {
         let innerGap: CGFloat = 3, columnGap: CGFloat = 4, groupGap: CGFloat = 8
         func colWidth(_ c: BarColumn) -> CGFloat { CGFloat(max(columns(c.top), columns(c.bottom))) * p }
         func groupWidth(_ g: BarGroup) -> CGFloat {
-            CGFloat(columns(g.label)) * lp + innerGap
-                + g.columns.map(colWidth).reduce(0, +) + columnGap * CGFloat(max(0, g.columns.count - 1))
+            let lw = CGFloat(columns(g.label)) * lp
+            guard !g.columns.isEmpty else { return lw }
+            return lw + innerGap + g.columns.map(colWidth).reduce(0, +) + columnGap * CGFloat(max(0, g.columns.count - 1))
         }
         let width = groups.map(groupWidth).reduce(0, +) + groupGap * CGFloat(max(0, groups.count - 1))
         return NSImage(size: NSSize(width: max(width, 1), height: height), flipped: true) { _ in
@@ -134,7 +137,7 @@ enum Brand {
         switch short {
         case "C": return NSColor(srgbRed: 0.93, green: 0.49, blue: 0.33, alpha: 1)   // Claude 주황
         case "G": return NSColor(srgbRed: 0.10, green: 0.75, blue: 0.55, alpha: 1)   // ChatGPT/Codex 초록
-        case "X": return NSColor(srgbRed: 0.40, green: 0.60, blue: 1.00, alpha: 1)   // Grok · Cursor 파랑
+        case "X": return NSColor(srgbRed: 0.40, green: 0.60, blue: 1.00, alpha: 1)   // Grok · Grok Build 파랑
         case "O": return NSColor(srgbRed: 0.72, green: 0.50, blue: 1.00, alpha: 1)   // OpenCode 보라
         case "*": return NSColor(srgbRed: 0.98, green: 0.78, blue: 0.20, alpha: 1)   // Gemini 노랑
         case "K": return NSColor(srgbRed: 0.20, green: 0.82, blue: 0.90, alpha: 1)   // Kimi 청록

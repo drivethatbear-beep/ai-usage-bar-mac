@@ -225,22 +225,6 @@ enum SQLiteRead {
     }
 }
 
-// MARK: - Cursor 요금제 이름(사용량은 Grok과 같은 공유 한도라 Grok 항목에 합쳐 보여준다)
-//
-// 2026년 8월 SpaceX(SpaceXAI)가 Cursor를 인수한 뒤 X Subscription 요금제는 Grok 앱·Grok Build·Cursor가
-// 주간 한도 하나를 같이 쓴다. Cursor 앱의 토큰도 더 이상 JWT가 아니라 예전 usage-summary 경로로는 읽히지 않는다.
-
-enum CursorPlan {
-    static let dbPath = home.appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb").path
-
-    /// "unified_ultra" → "Ultra". 통합 요금제가 아니면 nil.
-    static func unifiedTier() -> String? {
-        guard let t = SQLiteRead.string(dbPath, "SELECT value FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType'"),
-              t.hasPrefix("unified_") else { return nil }
-        return String(t.dropFirst("unified_".count)).replacingOccurrences(of: "_", with: " ").capitalized
-    }
-}
-
 // MARK: - OpenCode Go (OpenCode에 연결된 Go API 키 → opencode.ai/zen/go/v1/usage)
 
 enum OpenCodeProvider {
