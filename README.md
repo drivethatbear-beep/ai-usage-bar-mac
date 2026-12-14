@@ -1,6 +1,6 @@
 # AI Usage — macOS 메뉴 막대 AI 구독 사용량 모니터
 
-Claude · ChatGPT(Codex) · Gemini · Grok/Cursor · OpenCode Go 구독의 **남은 사용량과 리셋까지 남은 시간**, 그리고 **이 Mac의 CPU · GPU · 메모리 상태**를 macOS 메뉴 막대에 도트(pixel dot) 디자인으로 보여주는 앱입니다.
+Claude · ChatGPT(Codex) · Gemini · Grok/Cursor · OpenCode Go · Kimi Code 구독의 **남은 사용량과 리셋까지 남은 시간**, 그리고 **이 Mac의 CPU · GPU · 메모리 상태**를 macOS 메뉴 막대에 도트(pixel dot) 디자인으로 보여주는 앱입니다.
 
 > 🪟 Windows 작업표시줄 버전: [drivethatbear-beep/ai-usage-bar](https://github.com/drivethatbear-beep/ai-usage-bar)
 
@@ -22,6 +22,7 @@ C  96  52    G  9     ✦  99  99    X  95    O  100 98    M  28  33  70
 | 🟨 `✦` | Gemini | Pro · Flash(+ Antigravity 내 Claude) | Antigravity 로그인 토큰 |
 | 🟦 `X` | Grok · Cursor | 공유 주간 한도(Grok 앱 · Grok Build · Cursor) | 앱 안의 grok.com 로그인(+ Cursor 앱의 요금제 이름) |
 | 🟪 `O` | OpenCode Go | 5시간 · 주간 · 월간 | OpenCode에 연결된 Go API 키 |
+| 🟦 `K` | Kimi Code | 5시간 · 주간 · 월간, 부스터 잔액 | Kimi Code CLI 로그인 토큰(`~/.kimi-code/credentials/`, 주소는 `config.toml`) |
 | ⬜ `M` | 이 Mac | CPU(`c`) · GPU(`g`) · 메모리(`r`) **사용률**, GPU 메모리 · 스왑 · 메모리 압박 · 열 상태 | macOS 시스템 정보(3초마다, 관리자 권한 불필요) |
 
 > `M` 항목의 숫자는 남은 양이 아니라 **사용 중인 양**입니다. CPU·GPU는 70% 이상 주황, 90% 이상 빨강이고, 메모리는 macOS가 원래 넉넉히 채워 쓰기 때문에 사용률 대신 **메모리 압박**(경고 주황 · 위험 빨강)으로 색을 정합니다. 메뉴의 "Mac 상태 표시"로 끌 수 있습니다.
@@ -57,6 +58,7 @@ cd ai-usage-bar-mac
   defaults write io.github.drivethatbear-beep.ai-usage-bar geminiClientSecret "<client secret>"
   ```
 - **Grok · Cursor**: 메뉴의 "Grok · Cursor 로그인…"에서 grok.com에 한 번 로그인합니다. 자동으로 읽을 수 없을 때를 위한 수동 리셋 타이머도 있습니다.
+- **Kimi Code**: 터미널에서 `kimi login --region global`(kimi.ai) 또는 `kimi login`(kimi.com)으로 로그인합니다(메뉴의 "Kimi CLI 로그인…"은 kimi.ai). 15분짜리 액세스 토큰은 CLI와 같은 잠금을 지키며 앱이 갱신하고 같은 파일에 저장하므로 CLI 로그인과 충돌하지 않습니다.
 - **OpenCode Go**: OpenCode에서 Go 구독을 연결해 두면 됩니다(OpenCode DB `~/.local/share/opencode/opencode.db`의 `opencode-go` 연결을 읽기 전용으로 읽음). 환경 변수 `OPENCODE_API_KEY`가 있으면 그 키를 먼저 씁니다.
 
 메뉴 막대가 꽉 차면 macOS가 새 아이콘을 `«` 안으로 숨깁니다. 한 번만 ⌘(Command)를 누른 채 아이콘을 시계 쪽으로 끌어다 놓으면 그 위치가 유지됩니다.

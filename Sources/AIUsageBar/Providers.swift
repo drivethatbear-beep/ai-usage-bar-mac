@@ -427,3 +427,177 @@ enum GrokTimer {
         set { UserDefaults.standard.set(newValue?.timeIntervalSince1970 ?? 0, forKey: key) }
     }
 }
+
+// MARK: - Kimi Code (Kimi Code CLI OAuth 토큰 → <base_url>/usages)
+//
+// `kimi login`(kimi.com) 또는 `kimi login --region global`(kimi.ai)이 ~/.kimi-code/config.toml에
+// API 주소·OAuth 호스트·토큰 이름을, ~/.kimi-code/credentials/<이름>.json에 토큰을 둔다.
+// 액세스 토큰은 15분짜리라 이 앱도 갱신해야 한다. CLI와 같은 잠금(~/.kimi-code/oauth/<이름>.lock,
+// proper-lockfile 형식의 디렉터리)을 잡고, 잠금 안에서 파일을 다시 읽은 뒤 갱신해 같은 파일에 원자적으로 쓴다.
+// 그래서 회전된 refresh token을 CLI도 그대로 이어서 쓴다.
+
+enum KimiProvider {
+    private static let clientID = "17e5f671-d194-4dfb-9706-5516cb48c098"
+
+    private static var kimiHome: URL {
+        if let h = ProcessInfo.processInfo.environment["KIMI_CODE_HOME"], h.hasPrefix("/") { return URL(fileURLWithPath: h) }
+        return home.appendingPathComponent(".kimi-code")
+    }
+
+    struct Config { let baseURL: String; let oauthHost: String; let tokenName: String }
+
+    /// config.toml의 [providers."managed:kimi-code"] 블록에서 필요한 값만 읽는다.
+    static func config() -> Config {
+        let region = (try? String(contentsOf: kimiHome.appendingPathComponent("region"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let global = region == "global"
+        var base = global ? "https://api.kimi.ai/coding/v1" : "https://api.kimi.com/coding/v1"
+        var host = global ? "https://auth.kimi.ai" : "https://auth.kimi.com"
+        var name = "kimi-code"
+        if let toml = try? String(contentsOf: kimiHome.appendingPathComponent("config.toml"), encoding: .utf8) {
+            var section = ""
+            for raw in toml.split(separator: "\n") {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("[") { section = line; continue }
+                guard section.hasPrefix("[providers.\"managed:kimi-code\""),
+                      let eq = line.firstIndex(of: "=") else { continue }
+                let k = line[..<eq].trimmingCharacters(in: .whitespaces)
+                let v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                switch k {
+                case "base_url" where v.hasPrefix("https://"): base = v
+                case "oauth_host" where v.hasPrefix("https://"): host = v
+                case "key" where v.hasPrefix("oauth/"):
+                    let n = String(v.dropFirst("oauth/".count))
+                    if !n.isEmpty, !n.contains("/"), !n.hasPrefix(".") { name = n }
+                default: break
+                }
+            }
+        }
+        if let b = ProcessInfo.processInfo.environment["KIMI_CODE_BASE_URL"], b.hasPrefix("https://") { base = b }
+        func trim(_ s: String) -> String { s.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression) }
+        return Config(baseURL: trim(base), oauthHost: trim(host), tokenName: name)
+    }
+
+    private static func tokenFile(_ c: Config) -> URL { kimiHome.appendingPathComponent("credentials/\(c.tokenName).json") }
+
+    private static func loadToken(_ c: Config) -> [String: Any]? {
+        guard let d = try? Data(contentsOf: tokenFile(c)) else { return nil }
+        return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+    }
+
+    private static func expiry(_ t: [String: Any]) -> Date {
+        guard var e = HTTP.number(t["expires_at"]), e > 0 else { return .distantPast }
+        if e > 1e12 { e /= 1_000 }
+        return Date(timeIntervalSince1970: e)
+    }
+
+    /// CLI와 같은 proper-lockfile 잠금(디렉터리 mkdir). 5초 넘게 갱신되지 않은 잠금은 버려진 것으로 본다.
+    private static func withLock<T>(_ c: Config, _ body: () async throws -> T) async throws -> T {
+        let dir = kimiHome.appendingPathComponent("oauth")
+        let target = dir.appendingPathComponent(c.tokenName)
+        let lock = target.path + ".lock"
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if !fm.fileExists(atPath: target.path) { fm.createFile(atPath: target.path, contents: nil) }
+        var acquired = false
+        for _ in 0..<20 {
+            if mkdir(lock, 0o755) == 0 { acquired = true; break }
+            if let m = (try? fm.attributesOfItem(atPath: lock))?[.modificationDate] as? Date, m < Date().addingTimeInterval(-5) {
+                try? fm.removeItem(atPath: lock); continue
+            }
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+        guard acquired else { throw FetchError.auth("Kimi 토큰 갱신 대기 중 — 잠시 후 다시 시도") }
+        defer { try? fm.removeItem(atPath: lock) }
+        return try await body()
+    }
+
+    private static func deviceHeaders() -> [String: String] {
+        var h = ["X-Msh-Platform": "kimi_code_cli",
+                 "X-Msh-Device-Name": Host.current().localizedName ?? "Mac",
+                 "X-Msh-Device-Model": "Mac",
+                 "X-Msh-Os-Version": ProcessInfo.processInfo.operatingSystemVersionString]
+        if let v = runCommand("\(kimiHome.path)/bin/kimi", ["--version"]).flatMap({ String(data: $0, encoding: .utf8) })?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { h["X-Msh-Version"] = v }
+        if let id = (try? String(contentsOf: kimiHome.appendingPathComponent("device_id"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty { h["X-Msh-Device-Id"] = id }
+        // 헤더 값은 ASCII만 허용
+        return h.mapValues { String($0.unicodeScalars.filter { $0.isASCII && $0.value >= 0x20 }) }
+    }
+
+    /// 1분 안에 만료될 토큰이면 잠금을 잡고 갱신해 파일에 다시 쓴다.
+    private static func accessToken(_ c: Config) async throws -> String {
+        guard let tok = loadToken(c), let at = tok["access_token"] as? String, !at.isEmpty else {
+            throw FetchError.missing("Kimi 로그인 정보 없음 — 메뉴의 ‘Kimi CLI 로그인…’")
+        }
+        if expiry(tok) > Date().addingTimeInterval(60) { return at }
+        return try await withLock(c) {
+            guard let cur = loadToken(c) else { throw FetchError.missing("Kimi 로그인 정보 없음") }
+            if expiry(cur) > Date().addingTimeInterval(60), let a = cur["access_token"] as? String { return a }  // 그새 CLI가 갱신함
+            guard let refresh = cur["refresh_token"] as? String, !refresh.isEmpty else {
+                throw FetchError.auth("Kimi 재로그인 필요 — 메뉴의 ‘Kimi CLI 로그인…’")
+            }
+            var form = URLComponents()
+            form.queryItems = [.init(name: "client_id", value: clientID), .init(name: "grant_type", value: "refresh_token"),
+                               .init(name: "refresh_token", value: refresh)]
+            let body = (form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+            let json: [String: Any]
+            do {
+                json = try await HTTP.post(URL(string: c.oauthHost + "/api/oauth/token")!, body: Data(body.utf8),
+                                           contentType: "application/x-www-form-urlencoded",
+                                           headers: deviceHeaders().merging(["Accept": "application/json"]) { $1 })
+            } catch FetchError.auth {
+                throw FetchError.auth("Kimi 로그인 만료 — 메뉴의 ‘Kimi CLI 로그인…’")
+            }
+            guard let na = json["access_token"] as? String, !na.isEmpty,
+                  let nr = json["refresh_token"] as? String, !nr.isEmpty,
+                  let ein = HTTP.number(json["expires_in"]), ein > 0 else { throw FetchError.parse }
+            let wire: [String: Any] = ["access_token": na, "refresh_token": nr,
+                                       "expires_at": Int(Date().timeIntervalSince1970) + Int(ein),
+                                       "scope": json["scope"] as? String ?? cur["scope"] as? String ?? "",
+                                       "token_type": json["token_type"] as? String ?? "Bearer",
+                                       "expires_in": Int(ein)]
+            var data = try JSONSerialization.data(withJSONObject: wire, options: [.prettyPrinted, .sortedKeys])
+            data.append(0x0A)
+            let file = tokenFile(c)
+            let tmp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).tmp.\(getpid())")
+            FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
+            if rename(tmp.path, file.path) != 0 {
+                try? FileManager.default.removeItem(at: tmp)
+                throw FetchError.missing("Kimi 토큰 저장 실패")
+            }
+            return na
+        }
+    }
+
+    static func fetch() async throws -> ProviderUsage {
+        let c = config()
+        let token = try await accessToken(c)
+        let json: [String: Any]
+        do {
+            json = try await HTTP.getJSON(URL(string: c.baseURL + "/usages")!, headers: [
+                "Authorization": "Bearer \(token)",
+                "Accept": "application/json",
+            ])
+        } catch FetchError.auth {
+            throw FetchError.auth("Kimi 토큰 거부됨 — 메뉴의 ‘Kimi CLI 로그인…’")
+        }
+        guard let usages = json["usages"] as? [String: Any] else { throw FetchError.parse }
+
+        var u = ProviderUsage(name: c.baseURL.contains("kimi.ai") ? "Kimi Code (kimi.ai)" : "Kimi Code", short: "K")
+        // used_ratio는 0~1 비율이다.
+        for (key, label) in [("limit_5h", "5시간"), ("limit_7d", "주간"), ("limit_month_total", "월간")] {
+            guard let w = usages[key] as? [String: Any], let ratio = HTTP.number(w["used_ratio"]) else { continue }
+            u.windows.append(UsageWindow(label: label, usedPercent: min(max(ratio * 100, 0), 100),
+                                         resetsAt: (w["reset_time"] as? String).flatMap(Fmt.parseISO)))
+        }
+        // 부스터(추가 충전) 잔액. amount는 1센트 = 1e6 고정소수점.
+        if let wallet = json["boosterWallet"] as? [String: Any],
+           let bal = wallet["balance"] as? [String: Any], bal["type"] as? String == "BOOSTER",
+           let left = HTTP.number(bal["amountLeft"]) {
+            u.extras.append(String(format: "부스터 잔액 $%.2f", left / 1e6 / 100))
+        }
+        guard !u.windows.isEmpty else { throw FetchError.parse }
+        return u
+    }
+}

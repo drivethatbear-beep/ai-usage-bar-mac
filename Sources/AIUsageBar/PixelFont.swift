@@ -22,6 +22,7 @@ enum PixelFont {
         "X": ["101", "101", "010", "101", "101"],
         "O": ["010", "101", "101", "101", "010"],   // OpenCode (숫자 0과 구분되는 둥근 O)
         "*": ["010", "010", "111", "010", "010"],   // Gemini 반짝이
+        "K": ["101", "101", "110", "101", "101"],   // Kimi
         "M": ["101", "111", "111", "101", "101"],   // Mac 상태
         "c": ["000", "011", "100", "100", "011"],   // cpu
         "g": ["011", "101", "011", "001", "110"],   // gpu
@@ -136,6 +137,7 @@ enum Brand {
         case "X": return NSColor(srgbRed: 0.40, green: 0.60, blue: 1.00, alpha: 1)   // Grok · Cursor 파랑
         case "O": return NSColor(srgbRed: 0.72, green: 0.50, blue: 1.00, alpha: 1)   // OpenCode 보라
         case "*": return NSColor(srgbRed: 0.98, green: 0.78, blue: 0.20, alpha: 1)   // Gemini 노랑
+        case "K": return NSColor(srgbRed: 0.20, green: 0.82, blue: 0.90, alpha: 1)   // Kimi 청록
         default: return .labelColor
         }
     }

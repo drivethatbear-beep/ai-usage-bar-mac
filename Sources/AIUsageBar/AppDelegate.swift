@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var opencodeBlockedUntil: Date?
     private var gemini = ProviderUsage(name: "Gemini", short: "*", error: "불러오는 중…")
     private var geminiBlockedUntil: Date?
+    private var kimi = ProviderUsage(name: "Kimi Code", short: "K", error: "불러오는 중…")
+    private var kimiBlockedUntil: Date?
     private var lastRefresh: Date?
     private var refreshing = false
     private var timers: [Timer] = []
@@ -34,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         statusItem.autosaveName = "AIUsageBarItem"      // ⌘+드래그로 옮긴 위치 기억
         statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.toolTip = "AI 사용량 (Claude · ChatGPT/Codex · Gemini · Grok/Cursor · OpenCode)"
+        statusItem.button?.toolTip = "AI 사용량 (Claude · ChatGPT/Codex · Gemini · Grok/Cursor · OpenCode · Kimi)"
         GrokWeb.shared.onUpdate = { [weak self] in self?.renderTitle() }
 
         panel = UsagePanel(rootView: UsageWidgetView(
@@ -92,6 +94,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do { opencode = try await OpenCodeProvider.fetch(); opencode.fetchedAt = Date(); opencodeBlockedUntil = nil }
             catch { opencode = Self.failed(opencode, error, blocked: &opencodeBlockedUntil) }
         }
+        if kimiBlockedUntil.map({ $0 <= Date() }) ?? true {
+            do { kimi = try await KimiProvider.fetch(); kimi.fetchedAt = Date(); kimiBlockedUntil = nil }
+            catch { kimi = Self.failed(kimi, error, blocked: &kimiBlockedUntil) }
+        }
         GrokWeb.shared.refresh()   // 결과는 비동기로 도착해 onUpdate로 다시 그림
     }
 
@@ -110,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderTitle()
     }
 
-    private var providers: [ProviderUsage] { [claude, codex, gemini, GrokWeb.shared.usage(), opencode] }
+    private var providers: [ProviderUsage] { [claude, codex, gemini, GrokWeb.shared.usage(), opencode, kimi] }
 
     // MARK: - Menu bar (도트 글자: C32 G84 *90 X-- O98)
 
@@ -164,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(action("Grok 리셋 타이머(수동)…", #selector(setGrokTimer)))
         if GrokTimer.resetAt != nil { menu.addItem(action("Grok 타이머 해제", #selector(clearGrokTimer))) }
         menu.addItem(action("Claude CLI 로그인…", #selector(claudeLogin)))
+        menu.addItem(action("Kimi CLI 로그인…", #selector(kimiLogin)))
         menu.addItem(.separator())
         let sys = action("Mac 상태 표시 (CPU · GPU · 메모리)", #selector(toggleSystem))
         sys.state = showSystem ? .on : .off
@@ -229,12 +236,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func clearGrokTimer() { GrokTimer.resetAt = nil; renderTitle() }
 
     /// 터미널에서 `claude auth login`을 연다(.command 파일 방식이라 자동화 권한이 필요 없음).
-    @objc private func claudeLogin() {
+    @objc private func claudeLogin() { openLoginCommand("claude-login.command", "claude auth login") }
+
+    /// 터미널에서 `kimi login`을 연다.
+    @objc private func kimiLogin() {
+        openLoginCommand("kimi-login.command", "export PATH=\"$HOME/.kimi-code/bin:$PATH\"\nkimi login --region global")
+    }
+
+    private func openLoginCommand(_ name: String, _ command: String) {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AIUsageBar")
-        let script = dir.appendingPathComponent("claude-login.command")
+        let script = dir.appendingPathComponent(name)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try "#!/bin/zsh -l\nclaude auth login\necho\necho '완료되면 이 창을 닫고 AI Usage 메뉴에서 새로고침하세요.'\n"
+            try "#!/bin/zsh -l\n\(command)\necho\necho '완료되면 이 창을 닫고 AI Usage 메뉴에서 새로고침하세요.'\n"
                 .write(to: script, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
             NSWorkspace.shared.open(script)
