@@ -2,133 +2,122 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+/// 선택된 AI 서비스만 표시·조회하고 꺼진 서비스의 백그라운드 조회를 중지하는 코디네이터.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private var claude = ProviderUsage(name: "Claude", short: "C", error: "불러오는 중…")
-    private var codex = ProviderUsage(name: "ChatGPT · Codex", short: "G", error: "불러오는 중…")
-    private var claudeBlockedUntil: Date?
-    private var codexBlockedUntil: Date?
-    private var opencode = ProviderUsage(name: "OpenCode Go", short: "O", error: "불러오는 중…")
-    private var opencodeBlockedUntil: Date?
-    private var gemini = ProviderUsage(name: "Gemini", short: "*", error: "불러오는 중…")
-    private var geminiBlockedUntil: Date?
-    private var kimi = ProviderUsage(name: "Kimi Code", short: "K", error: "불러오는 중…")
-    private var kimiBlockedUntil: Date?
-    private var lastRefresh: Date?
-    private var refreshing = false
-    private var timers: [Timer] = []
-    private let store = UsageStore()
-    private var panel: UsagePanel?
-    private let showPanelKey = "showPanel"
-    private let showSystemKey = "showSystem"
-    private let monitor = SystemMonitor()
-    private var system: SystemStats?
-    private var showSystem: Bool { UserDefaults.standard.bool(forKey: showSystemKey) }
+final class UsageCoordinator {
+    typealias Fetcher = @MainActor () async throws -> ProviderUsage
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        Self.purgeLegacyCache()
-        UserDefaults.standard.register(defaults: [showSystemKey: true])
-        if showSystem { system = monitor.sample() }   // CPU 기준점(첫 값은 '--')
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
-        statusItem.menu = menu
-        statusItem.autosaveName = "AIUsageBarItem"      // ⌘+드래그로 옮긴 위치 기억
-        statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.toolTip = "AI 사용량 (Claude · ChatGPT/Codex · Gemini · Grok/Cursor · OpenCode · Kimi)"
-        GrokWeb.shared.onUpdate = { [weak self] in self?.renderTitle() }
+    let settings: ServiceSettings
+    private(set) var lastRefresh: Date?
+    private var usages: [ServiceID: ProviderUsage]
+    private var blockedUntil: [ServiceID: Date] = [:]
+    private var inFlight: Set<ServiceID> = []
+    private let fetchers: [ServiceID: Fetcher]
+    private let grokRefresh: @MainActor () -> Void
+    private let grokSuspend: @MainActor () -> Void
+    private let grokUsage: @MainActor () -> ProviderUsage
+    var onChange: (() -> Void)?
 
-        panel = UsagePanel(rootView: UsageWidgetView(
-            store: store,
-            onRefresh: { [weak self] in self?.refreshNow() },
-            onGrokTimer: { [weak self] in self?.setGrokTimer() },
-            onGrokLogin: { GrokWeb.shared.showLogin() },
-            onHide: { [weak self] in self?.togglePanel() }))
-        if UserDefaults.standard.bool(forKey: showPanelKey) { panel?.orderFrontRegardless() }
-        renderTitle()
-
-        Task { await refresh() }
-        if CommandLine.arguments.contains("--grok-login") { GrokWeb.shared.showLogin() }
-        // 5분마다 데이터 갱신, 30초마다 카운트다운 표시만 갱신
-        timers.append(Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
-        })
-        timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.renderTitle() }
-        })
-        // Mac 상태는 3초마다(가벼운 시스템 호출만 사용)
-        timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.sampleSystem() }
-        })
+    init(
+        settings: ServiceSettings = ServiceSettings(),
+        fetchers: [ServiceID: Fetcher]? = nil,
+        grokRefresh: @escaping @MainActor () -> Void = { GrokWeb.shared.refresh() },
+        grokSuspend: @escaping @MainActor () -> Void = { GrokWeb.suspendIfLoaded() },
+        grokUsage: @escaping @MainActor () -> ProviderUsage = { GrokWeb.currentUsage() }
+    ) {
+        self.settings = settings
+        self.usages = Dictionary(uniqueKeysWithValues: ServiceID.allCases.map { ($0, $0.initialUsage()) })
+        self.fetchers = fetchers ?? [
+            .claude: { try await ClaudeProvider.fetch() },
+            .codex: { try await CodexProvider.fetch() },
+            .gemini: { try await GeminiProvider.fetch() },
+            .opencode: { try await OpenCodeProvider.fetch() },
+            .kimi: { try await KimiProvider.fetch() },
+        ]
+        self.grokRefresh = grokRefresh
+        self.grokSuspend = grokSuspend
+        self.grokUsage = grokUsage
     }
 
-    /// 이전 버전이 URLSession 기본 캐시에 남긴 요청(토큰 포함)과 점검 로그를 지운다.
-    private static func purgeLegacyCache() {
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AIUsageBar")
-        for name in ["Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData", "grok-last.json"] {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+    var visibleProviders: [ProviderUsage] {
+        settings.enabledServices.map { id in
+            id == .grok ? grokUsage() : (usages[id] ?? id.initialUsage())
         }
     }
 
-    // MARK: - Data
-
-    private func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false; lastRefresh = Date(); renderTitle() }
-
-        if claudeBlockedUntil.map({ $0 <= Date() }) ?? true {
-            do { claude = try await ClaudeProvider.fetch(); claude.fetchedAt = Date(); claudeBlockedUntil = nil }
-            catch { claude = Self.failed(claude, error, blocked: &claudeBlockedUntil) }
-        }
-        if codexBlockedUntil.map({ $0 <= Date() }) ?? true {
-            do { codex = try await CodexProvider.fetch(); codex.fetchedAt = Date(); codexBlockedUntil = nil }
-            catch { codex = Self.failed(codex, error, blocked: &codexBlockedUntil) }
-        }
-        if geminiBlockedUntil.map({ $0 <= Date() }) ?? true {
-            do { gemini = try await GeminiProvider.fetch(); gemini.fetchedAt = Date(); geminiBlockedUntil = nil }
-            catch { gemini = Self.failed(gemini, error, blocked: &geminiBlockedUntil) }
-        }
-        if opencodeBlockedUntil.map({ $0 <= Date() }) ?? true {
-            do { opencode = try await OpenCodeProvider.fetch(); opencode.fetchedAt = Date(); opencodeBlockedUntil = nil }
-            catch { opencode = Self.failed(opencode, error, blocked: &opencodeBlockedUntil) }
-        }
-        if kimiBlockedUntil.map({ $0 <= Date() }) ?? true {
-            do { kimi = try await KimiProvider.fetch(); kimi.fetchedAt = Date(); kimiBlockedUntil = nil }
-            catch { kimi = Self.failed(kimi, error, blocked: &kimiBlockedUntil) }
-        }
-        GrokWeb.shared.refresh()   // 결과는 비동기로 도착해 onUpdate로 다시 그림
+    func refreshEnabled() async {
+        await refresh(services: settings.enabledServices)
     }
 
-    /// 실패해도 이전 데이터는 유지하고 '이전 데이터' 표시만 붙인다.
-    private static func failed(_ old: ProviderUsage, _ error: Error, blocked: inout Date?) -> ProviderUsage {
-        var u = old
-        u.error = error.localizedDescription
-        u.stale = !old.windows.isEmpty
-        if case FetchError.rateLimited(let until) = error { blocked = until }
-        return u
+    func refresh(services: [ServiceID]) async {
+        let targets = services.filter { settings.isEnabled($0) && !inFlight.contains($0) }
+        guard !targets.isEmpty else { return }
+
+        var apiTargets: [ServiceID] = []
+        for id in targets {
+            if id == .grok {
+                grokRefresh()
+                lastRefresh = Date()
+            } else {
+                apiTargets.append(id)
+            }
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for id in apiTargets {
+                inFlight.insert(id)
+                group.addTask { @MainActor in
+                    await self.fetchSingle(id)
+                }
+            }
+        }
+        lastRefresh = Date()
+        onChange?()
     }
 
-    private func sampleSystem() {
-        guard showSystem else { return }
-        system = monitor.sample()
-        renderTitle()
+    private func fetchSingle(_ id: ServiceID) async {
+        defer { inFlight.remove(id) }
+        guard blockedUntil[id].map({ $0 <= Date() }) ?? true,
+              let fetcher = fetchers[id] else { return }
+        do {
+            var u = try await fetcher()
+            u.fetchedAt = Date()
+            usages[id] = u
+            blockedUntil[id] = nil
+        } catch {
+            var old = usages[id] ?? id.initialUsage()
+            old.error = error.localizedDescription
+            old.stale = !old.windows.isEmpty
+            if case FetchError.rateLimited(let until) = error { blockedUntil[id] = until }
+            usages[id] = old
+        }
     }
 
-    private var providers: [ProviderUsage] { [claude, codex, gemini, GrokWeb.shared.usage(), opencode, kimi] }
+    @discardableResult
+    func setServiceEnabled(_ id: ServiceID, _ enabled: Bool) -> Task<Void, Never>? {
+        settings.setEnabled(id, enabled)
+        if !enabled && id == .grok { grokSuspend() }
+        onChange?()
+        guard enabled else { return nil }
+        return Task { await self.refresh(services: [id]) }
+    }
 
-    // MARK: - Menu bar (도트 글자: C32 G84 *90 X-- O98)
+    @discardableResult
+    func toggleService(_ id: ServiceID) -> Task<Void, Never>? {
+        setServiceEnabled(id, !settings.isEnabled(id))
+    }
 
-    private func renderTitle() {
-        store.providers = providers
-        store.system = system
-        store.now = Date()
-        // 이미지 안에서는 시스템 글자색이 메뉴 막대 밝기를 따르지 않으므로 직접 고른다.
-        let dark = statusItem.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let ink = dark ? NSColor(white: 1, alpha: 0.9) : NSColor(white: 0, alpha: 0.8)
-        let faint = ink.withAlphaComponent(0.35)
-        var groups: [PixelFont.BarGroup] = providers.map { p in
+    @discardableResult
+    func enableAll() -> Task<Void, Never>? {
+        let newlyEnabled = ServiceID.allCases.filter { !settings.isEnabled($0) }
+        settings.enableAll()
+        onChange?()
+        guard !newlyEnabled.isEmpty else { return nil }
+        return Task { await self.refresh(services: newlyEnabled) }
+    }
+
+    func barGroups(system: SystemStats?, ink: NSColor, faint: NSColor) -> [PixelFont.BarGroup] {
+        var groups: [PixelFont.BarGroup] = visibleProviders.map { p in
             let brand = Brand.nsColor(p.short)
             // 앞의 두 기간만 표시(Claude: 5시간 + 7일, 모델별 주간 창은 드롭다운에서)
             let cols = p.windows.prefix(2).map { w -> PixelFont.BarColumn in
@@ -147,15 +136,122 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             groups.append(.init(label: "M", labelColor: ink, columns: cols))
         }
+        if groups.isEmpty {
+            // 모든 항목을 껐을 때도 메뉴 막대 아이콘을 클릭해 다시 켤 수 있도록 AI 배지를 남긴다.
+            return [.init(label: "AI", labelColor: ink.withAlphaComponent(0.65), columns: [])]
+        }
+        return groups
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private lazy var coordinator = UsageCoordinator(
+        grokRefresh: { [weak self] in
+            GrokWeb.shared.onUpdate = { [weak self] in self?.renderTitle() }
+            GrokWeb.shared.refresh()
+        },
+        grokSuspend: { GrokWeb.suspendIfLoaded() },
+        grokUsage: { GrokWeb.currentUsage() }
+    )
+    private var timers: [Timer] = []
+    private let store = UsageStore()
+    private var panel: UsagePanel?
+    private let showPanelKey = "showPanel"
+    private let monitor = SystemMonitor()
+    private var system: SystemStats?
+    private weak var activeMenu: NSMenu?
+    private weak var activeCardItem: NSMenuItem?
+    private weak var activeCardView: NSView?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.purgeLegacyCache()
+        coordinator.onChange = { [weak self] in self?.renderTitle() }
+        if coordinator.settings.showSystem { system = monitor.sample() }   // CPU 기준점(첫 값은 '--')
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+        statusItem.autosaveName = "AIUsageBarItem"      // ⌘+드래그로 옮긴 위치 기억
+        statusItem.button?.imagePosition = .imageOnly
+
+        panel = UsagePanel(rootView: UsageWidgetView(
+            store: store,
+            onRefresh: { [weak self] in self?.refreshNow() },
+            onToggleService: { [weak self] id in self?.handleToggleService(id) },
+            onToggleSystem: { [weak self] in self?.toggleSystem() },
+            onEnableAll: { [weak self] in self?.handleEnableAll() },
+            onGrokTimer: { [weak self] in self?.setGrokTimer() },
+            onGrokLogin: { [weak self] in self?.grokLogin() },
+            onHide: { [weak self] in self?.togglePanel() }))
+        if UserDefaults.standard.bool(forKey: showPanelKey) { panel?.orderFrontRegardless() }
+        renderTitle()
+
+        Task { await coordinator.refreshEnabled() }
+        if CommandLine.arguments.contains("--grok-login") { grokLogin() }
+        // 5분마다 활성 서비스만 데이터 갱신, 30초마다 카운트다운 표시만 갱신
+        timers.append(Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.coordinator.refreshEnabled() }
+        })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.renderTitle() }
+        })
+        // Mac 상태는 3초마다(켜져 있을 때만 가벼운 시스템 호출 사용)
+        timers.append(Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.sampleSystem() }
+        })
+    }
+
+    /// 이전 버전이 URLSession 기본 캐시에 남긴 요청(토큰 포함)과 점검 로그를 지운다.
+    private static func purgeLegacyCache() {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AIUsageBar")
+        for name in ["Cache.db", "Cache.db-shm", "Cache.db-wal", "fsCachedData", "grok-last.json"] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+    }
+
+    private func sampleSystem() {
+        guard coordinator.settings.showSystem else { return }
+        system = monitor.sample()
+        renderTitle()
+    }
+
+    // MARK: - Menu bar (도트 글자: C32 G84 *90 X-- O98 K92)
+
+    private func renderTitle() {
+        let settings = coordinator.settings
+        store.providers = coordinator.visibleProviders
+        store.system = settings.showSystem ? system : nil
+        store.enabledServices = Set(settings.enabledServices)
+        store.showSystemEnabled = settings.showSystem
+        store.now = Date()
+        statusItem.button?.toolTip = settings.toolTipText
+
+        // 이미지 안에서는 시스템 글자색이 메뉴 막대 밝기를 따르지 않으므로 직접 고른다.
+        let dark = statusItem.button?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let ink = dark ? NSColor(white: 1, alpha: 0.9) : NSColor(white: 0, alpha: 0.8)
+        let faint = ink.withAlphaComponent(0.35)
+        let groups = coordinator.barGroups(system: settings.showSystem ? system : nil, ink: ink, faint: faint)
         statusItem.button?.image = PixelFont.menuBarImage(groups)
+
+        if let menu = activeMenu, let item = activeCardItem, let view = activeCardView {
+            view.invalidateIntrinsicContentSize()
+            view.layoutSubtreeIfNeeded()
+            view.frame.size = view.fittingSize
+            menu.itemChanged(item)
+        }
     }
 
     // MARK: - Dropdown menu (열 때마다 새로 그림 → 카운트다운이 항상 최신)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        store.providers = providers
-        store.system = system
+        let settings = coordinator.settings
+        store.providers = coordinator.visibleProviders
+        store.system = settings.showSystem ? system : nil
+        store.enabledServices = Set(settings.enabledServices)
+        store.showSystemEnabled = settings.showSystem
         store.now = Date()
 
         let card = NSHostingView(rootView: UsageWidgetView(store: store, embedded: true))
@@ -163,18 +259,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let cardItem = NSMenuItem()
         cardItem.view = card
         menu.addItem(cardItem)
+        activeMenu = menu
+        activeCardItem = cardItem
+        activeCardView = card
         menu.addItem(.separator())
 
         menu.addItem(action("지금 새로고침", #selector(refreshNow), key: "r"))
-        menu.addItem(action("Grok · Cursor 로그인…", #selector(grokLogin)))
-        menu.addItem(action("Grok 리셋 타이머(수동)…", #selector(setGrokTimer)))
-        if GrokTimer.resetAt != nil { menu.addItem(action("Grok 타이머 해제", #selector(clearGrokTimer))) }
-        menu.addItem(action("Claude CLI 로그인…", #selector(claudeLogin)))
-        menu.addItem(action("Kimi CLI 로그인…", #selector(kimiLogin)))
+
+        let pickerItem = NSMenuItem(title: "표시할 서비스", action: nil, keyEquivalent: "")
+        let pickerSubmenu = NSMenu()
+        pickerSubmenu.autoenablesItems = false
+        let pickerView = NSHostingView(rootView: ServicePickerMenuView(
+            store: store,
+            onToggleService: { [weak self] id in self?.handleToggleService(id) },
+            onToggleSystem: { [weak self] in self?.toggleSystem() },
+            onEnableAll: { [weak self] in self?.handleEnableAll() }
+        ))
+        pickerView.frame.size = pickerView.fittingSize
+        let pickerHosted = NSMenuItem()
+        pickerHosted.view = pickerView
+        pickerSubmenu.addItem(pickerHosted)
+        pickerItem.submenu = pickerSubmenu
+        menu.addItem(pickerItem)
+
+        var addedServiceActions = false
+        func addServiceAction(_ item: NSMenuItem) {
+            if !addedServiceActions {
+                menu.addItem(.separator())
+                addedServiceActions = true
+            }
+            menu.addItem(item)
+        }
+        if settings.isEnabled(.grok) {
+            addServiceAction(action("Grok 로그인…", #selector(grokLogin)))
+            addServiceAction(action("Grok 리셋 타이머(수동)…", #selector(setGrokTimer)))
+            if GrokTimer.resetAt != nil { addServiceAction(action("Grok 타이머 해제", #selector(clearGrokTimer))) }
+        }
+        if settings.isEnabled(.claude) {
+            addServiceAction(action("Claude CLI 로그인…", #selector(claudeLogin)))
+        }
+        if settings.isEnabled(.kimi) {
+            addServiceAction(action("Kimi CLI 로그인…", #selector(kimiLogin)))
+        }
+
         menu.addItem(.separator())
-        let sys = action("Mac 상태 표시 (CPU · GPU · 메모리)", #selector(toggleSystem))
-        sys.state = showSystem ? .on : .off
-        menu.addItem(sys)
         let widget = action("화면 위젯으로도 표시", #selector(togglePanel), key: "w")
         widget.state = panel?.isVisible == true ? .on : .off
         menu.addItem(widget)
@@ -182,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
         menu.addItem(.separator())
-        if let t = lastRefresh {
+        if let t = coordinator.lastRefresh {
             let info = NSMenuItem(title: "마지막 갱신 \(Fmt.clock(t)) · 5분마다 자동", action: nil, keyEquivalent: "")
             info.isEnabled = false
             menu.addItem(info)
@@ -190,6 +318,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quit = NSMenuItem(title: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if activeMenu === menu {
+            activeMenu = nil
+            activeCardItem = nil
+            activeCardView = nil
+        }
     }
 
     private func action(_ title: String, _ sel: Selector, key: String = "") -> NSMenuItem {
@@ -200,7 +336,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Actions
 
-    @objc private func refreshNow() { Task { await refresh() } }
+    @objc private func refreshNow() { Task { await coordinator.refreshEnabled() } }
+
+    private func handleToggleService(_ id: ServiceID) {
+        _ = coordinator.toggleService(id)
+    }
+
+    private func handleEnableAll() {
+        let wasSystemOff = !coordinator.settings.showSystem
+        _ = coordinator.enableAll()
+        if wasSystemOff { system = monitor.sample() }
+        renderTitle()
+    }
 
     @objc private func togglePanel() {
         guard let panel else { return }
@@ -209,12 +356,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleSystem() {
-        UserDefaults.standard.set(!showSystem, forKey: showSystemKey)
-        system = showSystem ? monitor.sample() : nil
+        let on = coordinator.settings.toggleSystem()
+        system = on ? monitor.sample() : nil
         renderTitle()
     }
 
-    @objc private func grokLogin() { GrokWeb.shared.showLogin() }
+    @objc private func grokLogin() {
+        GrokWeb.shared.onUpdate = { [weak self] in self?.renderTitle() }
+        GrokWeb.shared.showLogin()
+    }
 
     @objc func setGrokTimer() {
         NSApp.activate(ignoringOtherApps: true)
@@ -268,8 +418,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = message
         alert.runModal()
     }
-}
-
-private extension String {
-    func ifEmpty(_ other: String) -> String { isEmpty ? other : self }
 }

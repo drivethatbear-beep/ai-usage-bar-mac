@@ -6,6 +6,12 @@ final class UsageStore: ObservableObject {
     @Published var providers: [ProviderUsage] = []
     @Published var now = Date()
     @Published var system: SystemStats?
+    @Published var enabledServices: Set<ServiceID> = Set(ServiceID.allCases)
+    @Published var showSystemEnabled = true
+
+    var allEnabled: Bool {
+        enabledServices.count == ServiceID.allCases.count && showSystemEnabled
+    }
 }
 
 /// 사용률(높을수록 나쁨) 색: 90% 이상 빨강 · 70% 이상 주황
@@ -32,12 +38,21 @@ struct UsageWidgetView: View {
     @ObservedObject var store: UsageStore
     var embedded = false
     var onRefresh: () -> Void = {}
+    var onToggleService: (ServiceID) -> Void = { _ in }
+    var onToggleSystem: () -> Void = {}
+    var onEnableAll: () -> Void = {}
     var onGrokTimer: () -> Void = {}
     var onGrokLogin: () -> Void = {}
     var onHide: () -> Void = {}
 
     var body: some View {
         let content = VStack(alignment: .leading, spacing: 10) {
+            if store.providers.isEmpty && store.system == nil {
+                Text("표시할 항목이 없습니다 — ‘표시할 서비스’에서 선택하세요.")
+                    .font(mono)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            }
             ForEach(store.providers, id: \.short) { p in
                 ProviderBlock(p: p)
                 if p.short != store.providers.last?.short { DottedDivider() }
@@ -60,12 +75,136 @@ struct UsageWidgetView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.12)))
                 .contextMenu {
                     Button("지금 새로고침", action: onRefresh)
-                    Button("Grok · Cursor 로그인…", action: onGrokLogin)
-                    Button("Grok 리셋 타이머(수동)…", action: onGrokTimer)
+                    Menu("표시할 서비스") {
+                        ForEach(ServiceID.allCases, id: \.self) { id in
+                            Toggle(id.title, isOn: Binding(
+                                get: { store.enabledServices.contains(id) },
+                                set: { _ in onToggleService(id) }
+                            ))
+                        }
+                        Divider()
+                        Toggle("Mac 상태 (CPU · GPU · 메모리)", isOn: Binding(
+                            get: { store.showSystemEnabled },
+                            set: { _ in onToggleSystem() }
+                        ))
+                        if !store.allEnabled {
+                            Divider()
+                            Button("모두 표시", action: onEnableAll)
+                        }
+                    }
+                    if store.enabledServices.contains(.grok) {
+                        Divider()
+                        Button("Grok 로그인…", action: onGrokLogin)
+                        Button("Grok 리셋 타이머(수동)…", action: onGrokTimer)
+                    }
                     Divider()
                     Button("위젯 숨기기", action: onHide)
                 }
         }
+    }
+}
+
+/// 드롭다운의 '표시할 서비스' 하위 메뉴. 클릭해도 메뉴가 닫히지 않아 여러 항목을 연속으로 켜고 끌 수 있다.
+struct ServicePickerMenuView: View {
+    @ObservedObject var store: UsageStore
+    var onToggleService: (ServiceID) -> Void
+    var onToggleSystem: () -> Void
+    var onEnableAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(ServiceID.allCases, id: \.self) { id in
+                ServiceToggleRow(
+                    title: id.title,
+                    short: id.short == "*" ? "✦" : id.short,
+                    dotColor: Brand.color(id.short),
+                    isOn: store.enabledServices.contains(id),
+                    action: { onToggleService(id) }
+                )
+            }
+            Divider().padding(.vertical, 3)
+            ServiceToggleRow(
+                title: "Mac 상태 (CPU · GPU · 메모리)",
+                short: "M",
+                dotColor: Color.primary.opacity(0.75),
+                isOn: store.showSystemEnabled,
+                action: onToggleSystem
+            )
+            Divider().padding(.vertical, 3)
+            ServiceActionRow(title: "모두 표시", enabled: !store.allEnabled, action: onEnableAll)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .frame(width: 248)
+    }
+}
+
+private struct ServiceToggleRow: View {
+    let title: String
+    let short: String
+    let dotColor: Color
+    let isOn: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(isOn ? 1 : 0)
+                    .frame(width: 13)
+                Circle()
+                    .fill(hovering ? Color.white : dotColor)
+                    .frame(width: 7, height: 7)
+                Text(title)
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(short)
+                    .font(mono)
+                    .foregroundStyle(hovering ? Color.white.opacity(0.8) : .secondary)
+            }
+            .foregroundStyle(hovering ? Color.white : .primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(hovering ? Color.accentColor : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct ServiceActionRow: View {
+    let title: String
+    let enabled: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: { if enabled { action() } }) {
+            HStack(spacing: 7) {
+                Color.clear.frame(width: 13, height: 11)
+                Text(title)
+                    .font(.system(size: 13))
+                Spacer()
+            }
+            .foregroundStyle(!enabled ? Color.secondary.opacity(0.5) : (hovering ? Color.white : .primary))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(enabled && hovering ? Color.accentColor : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .onHover { hovering = $0 }
     }
 }
 
