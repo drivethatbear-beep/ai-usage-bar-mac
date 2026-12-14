@@ -21,6 +21,120 @@ struct ProviderUsage {
     var fetchedAt: Date?
 }
 
+/// 선택 가능한 AI 서비스 식별자(메뉴 막대 표시 순서).
+enum ServiceID: String, CaseIterable, Hashable {
+    case claude
+    case codex
+    case gemini
+    case grok
+    case opencode
+    case kimi
+
+    var title: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "ChatGPT · Codex"
+        case .gemini: return "Gemini"
+        case .grok: return "Grok · Grok Build"
+        case .opencode: return "OpenCode Go"
+        case .kimi: return "Kimi Code"
+        }
+    }
+
+    var short: String {
+        switch self {
+        case .claude: return "C"
+        case .codex: return "G"
+        case .gemini: return "*"
+        case .grok: return "X"
+        case .opencode: return "O"
+        case .kimi: return "K"
+        }
+    }
+
+    var defaultsKey: String {
+        switch self {
+        case .claude: return "showClaude"
+        case .codex: return "showCodex"
+        case .gemini: return "showGemini"
+        case .grok: return "showGrok"
+        case .opencode: return "showOpenCode"
+        case .kimi: return "showKimi"
+        }
+    }
+
+    func initialUsage() -> ProviderUsage {
+        ProviderUsage(name: title, short: short, error: "불러오는 중…")
+    }
+}
+
+/// 표시할 AI 서비스 및 Mac 상태 설정(UserDefaults 저장, 미설정 시 모두 켜짐).
+final class ServiceSettings {
+    static let showSystemKey = "showSystem"
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func isEnabled(_ id: ServiceID) -> Bool {
+        guard defaults.object(forKey: id.defaultsKey) != nil else { return true }
+        return defaults.bool(forKey: id.defaultsKey)
+    }
+
+    func setEnabled(_ id: ServiceID, _ enabled: Bool) {
+        defaults.set(enabled, forKey: id.defaultsKey)
+    }
+
+    @discardableResult
+    func toggle(_ id: ServiceID) -> Bool {
+        let next = !isEnabled(id)
+        setEnabled(id, next)
+        return next
+    }
+
+    var enabledServices: [ServiceID] {
+        ServiceID.allCases.filter(isEnabled)
+    }
+
+    var showSystem: Bool {
+        get {
+            guard defaults.object(forKey: Self.showSystemKey) != nil else { return true }
+            return defaults.bool(forKey: Self.showSystemKey)
+        }
+        set {
+            defaults.set(newValue, forKey: Self.showSystemKey)
+        }
+    }
+
+    @discardableResult
+    func toggleSystem() -> Bool {
+        let next = !showSystem
+        showSystem = next
+        return next
+    }
+
+    var allEnabled: Bool {
+        ServiceID.allCases.allSatisfy(isEnabled) && showSystem
+    }
+
+    var hasAnyVisibleItem: Bool {
+        !enabledServices.isEmpty || showSystem
+    }
+
+    func enableAll() {
+        for id in ServiceID.allCases { setEnabled(id, true) }
+        showSystem = true
+    }
+
+    var toolTipText: String {
+        var names = enabledServices.map(\.title)
+        if names.isEmpty && showSystem { names.append("Mac 상태") }
+        guard !names.isEmpty else { return "AI 사용량" }
+        return "AI 사용량 (\(names.joined(separator: " · ")))"
+    }
+}
+
 enum FetchError: LocalizedError {
     case auth(String)
     case rateLimited(until: Date)
