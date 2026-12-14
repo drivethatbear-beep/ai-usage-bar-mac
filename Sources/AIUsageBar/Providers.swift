@@ -422,6 +422,7 @@ enum GrokTimer {
 
 enum KimiProvider {
     private static let clientID = "17e5f671-d194-4dfb-9706-5516cb48c098"
+    static let lockStaleInterval: TimeInterval = 30
 
     private static var kimiHome: URL {
         if let h = ProcessInfo.processInfo.environment["KIMI_CODE_HOME"], h.hasPrefix("/") { return URL(fileURLWithPath: h) }
@@ -430,39 +431,74 @@ enum KimiProvider {
 
     struct Config { let baseURL: String; let oauthHost: String; let tokenName: String }
 
+    /// 공식 Kimi 도메인(kimi.ai / kimi.com 및 하위 도메인)의 HTTPS 주소만 허용한다.
+    private static func allowedURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        guard let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host?.lowercased(),
+              host == "kimi.ai" || host == "kimi.com" || host.hasSuffix(".kimi.ai") || host.hasSuffix(".kimi.com") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// TOML 한 줄의 `=` 오른쪽에서 따옴표 리터럴 또는 인라인 주석(`#`) 이전 값을 추출한다.
+    private static func parseTomlValue(_ raw: Substring) -> String {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        if let quote = s.first, quote == "\"" || quote == "'" {
+            let rest = s.dropFirst()
+            if let end = rest.firstIndex(of: quote) { return String(rest[..<end]) }
+            return ""
+        }
+        if let hash = s.firstIndex(of: "#") {
+            return s[..<hash].trimmingCharacters(in: .whitespaces)
+        }
+        return s
+    }
+
     /// config.toml의 [providers."managed:kimi-code"] 블록에서 필요한 값만 읽는다.
-    static func config() -> Config {
-        let region = (try? String(contentsOf: kimiHome.appendingPathComponent("region"), encoding: .utf8))?
+    static func config(
+        homeDir: URL? = nil,
+        envBaseURL: String? = ProcessInfo.processInfo.environment["KIMI_CODE_BASE_URL"]
+    ) -> Config {
+        let root = homeDir ?? kimiHome
+        let region = (try? String(contentsOf: root.appendingPathComponent("region"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let global = region == "global"
         var base = global ? "https://api.kimi.ai/coding/v1" : "https://api.kimi.com/coding/v1"
         var host = global ? "https://auth.kimi.ai" : "https://auth.kimi.com"
         var name = "kimi-code"
-        if let toml = try? String(contentsOf: kimiHome.appendingPathComponent("config.toml"), encoding: .utf8) {
+        if let toml = try? String(contentsOf: root.appendingPathComponent("config.toml"), encoding: .utf8) {
             var section = ""
-            for raw in toml.split(separator: "\n") {
+            for raw in toml.split(whereSeparator: \.isNewline) {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 if line.hasPrefix("[") { section = line; continue }
                 guard section.hasPrefix("[providers.\"managed:kimi-code\""),
                       let eq = line.firstIndex(of: "=") else { continue }
                 let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                let v = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                let v = parseTomlValue(line[line.index(after: eq)...])
                 switch k {
-                case "base_url" where v.hasPrefix("https://"): base = v
-                case "oauth_host" where v.hasPrefix("https://"): host = v
+                case "base_url":
+                    if let valid = allowedURL(v) { base = valid }
+                case "oauth_host":
+                    if let valid = allowedURL(v) { host = valid }
                 case "key" where v.hasPrefix("oauth/"):
                     let n = String(v.dropFirst("oauth/".count))
-                    if !n.isEmpty, !n.contains("/"), !n.hasPrefix(".") { name = n }
+                    if !n.isEmpty, !n.contains("/"), !n.contains(".."), !n.hasPrefix(".") { name = n }
                 default: break
                 }
             }
         }
-        if let b = ProcessInfo.processInfo.environment["KIMI_CODE_BASE_URL"], b.hasPrefix("https://") { base = b }
-        func trim(_ s: String) -> String { s.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression) }
-        return Config(baseURL: trim(base), oauthHost: trim(host), tokenName: name)
+        if let b = envBaseURL, let valid = allowedURL(b) { base = valid }
+        return Config(baseURL: base, oauthHost: host, tokenName: name)
     }
 
-    private static func tokenFile(_ c: Config) -> URL { kimiHome.appendingPathComponent("credentials/\(c.tokenName).json") }
+    private static func tokenFile(_ c: Config, homeDir: URL? = nil) -> URL {
+        (homeDir ?? kimiHome).appendingPathComponent("credentials/\(c.tokenName).json")
+    }
 
     private static func loadToken(_ c: Config) -> [String: Any]? {
         guard let d = try? Data(contentsOf: tokenFile(c)) else { return nil }
@@ -475,24 +511,36 @@ enum KimiProvider {
         return Date(timeIntervalSince1970: e)
     }
 
-    /// CLI와 같은 proper-lockfile 잠금(디렉터리 mkdir). 5초 넘게 갱신되지 않은 잠금은 버려진 것으로 본다.
-    private static func withLock<T>(_ c: Config, _ body: () async throws -> T) async throws -> T {
-        let dir = kimiHome.appendingPathComponent("oauth")
+    /// CLI와 같은 proper-lockfile 잠금(디렉터리 mkdir). HTTP 타임아웃(20초)보다 긴 30초가 지나야 버려진 잠금으로 본다.
+    static func withLock<T>(_ c: Config, homeDir: URL? = nil, _ body: () async throws -> T) async throws -> T {
+        let dir = (homeDir ?? kimiHome).appendingPathComponent("oauth")
         let target = dir.appendingPathComponent(c.tokenName)
         let lock = target.path + ".lock"
+        let ownerFile = lock + "/owner"
+        let ownerToken = UUID().uuidString
         let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if !fm.fileExists(atPath: target.path) { fm.createFile(atPath: target.path, contents: nil) }
+        if !fm.fileExists(atPath: target.path) { _ = fm.createFile(atPath: target.path, contents: nil) }
         var acquired = false
         for _ in 0..<20 {
-            if mkdir(lock, 0o755) == 0 { acquired = true; break }
-            if let m = (try? fm.attributesOfItem(atPath: lock))?[.modificationDate] as? Date, m < Date().addingTimeInterval(-5) {
+            if mkdir(lock, 0o755) == 0 {
+                try? ownerToken.write(toFile: ownerFile, atomically: true, encoding: .utf8)
+                acquired = true
+                break
+            }
+            if let m = (try? fm.attributesOfItem(atPath: lock))?[.modificationDate] as? Date,
+               m < Date().addingTimeInterval(-lockStaleInterval) {
                 try? fm.removeItem(atPath: lock); continue
             }
             try await Task.sleep(nanoseconds: 500_000_000)
         }
         guard acquired else { throw FetchError.auth("Kimi 토큰 갱신 대기 중 — 잠시 후 다시 시도") }
-        defer { try? fm.removeItem(atPath: lock) }
+        defer {
+            let currentOwner = try? String(contentsOfFile: ownerFile, encoding: .utf8)
+            if currentOwner == nil || currentOwner == ownerToken {
+                try? fm.removeItem(atPath: lock)
+            }
+        }
         return try await body()
     }
 
@@ -521,13 +569,14 @@ enum KimiProvider {
             guard let refresh = cur["refresh_token"] as? String, !refresh.isEmpty else {
                 throw FetchError.auth("Kimi 재로그인 필요 — 메뉴의 ‘Kimi CLI 로그인…’")
             }
+            guard let tokenURL = URL(string: c.oauthHost + "/api/oauth/token") else { throw FetchError.parse }
             var form = URLComponents()
             form.queryItems = [.init(name: "client_id", value: clientID), .init(name: "grant_type", value: "refresh_token"),
                                .init(name: "refresh_token", value: refresh)]
             let body = (form.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
             let json: [String: Any]
             do {
-                json = try await HTTP.post(URL(string: c.oauthHost + "/api/oauth/token")!, body: Data(body.utf8),
+                json = try await HTTP.post(tokenURL, body: Data(body.utf8),
                                            contentType: "application/x-www-form-urlencoded",
                                            headers: deviceHeaders().merging(["Accept": "application/json"]) { $1 })
             } catch FetchError.auth {
@@ -545,7 +594,10 @@ enum KimiProvider {
             data.append(0x0A)
             let file = tokenFile(c)
             let tmp = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).tmp.\(getpid())")
-            FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
+            try? FileManager.default.removeItem(at: tmp)
+            guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw FetchError.missing("Kimi 토큰 저장 실패")
+            }
             if rename(tmp.path, file.path) != 0 {
                 try? FileManager.default.removeItem(at: tmp)
                 throw FetchError.missing("Kimi 토큰 저장 실패")
@@ -557,9 +609,10 @@ enum KimiProvider {
     static func fetch() async throws -> ProviderUsage {
         let c = config()
         let token = try await accessToken(c)
+        guard let usagesURL = URL(string: c.baseURL + "/usages") else { throw FetchError.parse }
         let json: [String: Any]
         do {
-            json = try await HTTP.getJSON(URL(string: c.baseURL + "/usages")!, headers: [
+            json = try await HTTP.getJSON(usagesURL, headers: [
                 "Authorization": "Bearer \(token)",
                 "Accept": "application/json",
             ])

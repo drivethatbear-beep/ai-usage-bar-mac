@@ -27,6 +27,8 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
     private var loginWindow: NSWindow?
     private var windows: [String: UsageWindow] = [:]     // 모델/엔드포인트별
     private var lastData: Date?
+    private var probeTask: Task<Void, Never>?
+    private(set) var isSuspended = false
     private(set) var needsLogin = false
     var onUpdate: (() -> Void)?
 
@@ -46,11 +48,15 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
     // MARK: - Public
 
     func refresh() {
+        isSuspended = false
         if webView.url?.host?.hasSuffix("grok.com") == true, !webView.isLoading { probe() }
         else { webView.load(URLRequest(url: URL(string: "https://grok.com/")!)) }
     }
 
     func suspend() {
+        isSuspended = true
+        probeTask?.cancel()
+        probeTask = nil
         webView.stopLoading()
         if loginWindow?.isVisible != true {
             webView.load(URLRequest(url: URL(string: "about:blank")!))
@@ -58,6 +64,7 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
     }
 
     func showLogin() {
+        isSuspended = false
         if loginWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 760),
                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
@@ -178,22 +185,35 @@ final class GrokWeb: NSObject, WKNavigationDelegate, NSWindowDelegate {
     /// 주소창이 없으므로 지금 보고 있는 도메인을 창 제목에 보여준다(피싱 확인용).
     nonisolated func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         Task { @MainActor in
-            let host = webView.url?.host ?? "?"
+            guard let url = webView.url, url.absoluteString != "about:blank" else { return }
+            let host = url.host ?? "?"
             let secure = webView.hasOnlySecureContent ? "🔒" : "⚠︎"
             self.loginWindow?.title = "Grok 로그인 — \(secure) \(host)  (로그인 후 창을 닫으세요)"
         }
     }
 
-    /// 로그인 창을 닫으면 바로 사용량을 다시 읽는다.
+    func handleLoginWindowClose() {
+        if isSuspended {
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+        } else {
+            probe()
+        }
+    }
+
+    /// 로그인 창을 닫으면 바로 사용량을 다시 읽거나, 일시중지 상태면 웹뷰를 비운다.
     nonisolated func windowWillClose(_ notification: Notification) {
-        Task { @MainActor in self.probe() }
+        Task { @MainActor in self.handleLoginWindowClose() }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
-            guard webView.url?.host?.hasSuffix("grok.com") == true else { return }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self.probe()
+            guard !self.isSuspended, webView.url?.host?.hasSuffix("grok.com") == true else { return }
+            self.probeTask?.cancel()
+            self.probeTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, !self.isSuspended, webView.url?.host?.hasSuffix("grok.com") == true else { return }
+                self.probe()
+            }
         }
     }
 }

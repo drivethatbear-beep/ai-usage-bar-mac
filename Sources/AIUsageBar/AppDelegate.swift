@@ -147,7 +147,9 @@ final class UsageCoordinator {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let initialSettings: ServiceSettings
     private lazy var coordinator = UsageCoordinator(
+        settings: initialSettings,
         grokRefresh: { [weak self] in
             GrokWeb.shared.onUpdate = { [weak self] in self?.renderTitle() }
             GrokWeb.shared.refresh()
@@ -164,6 +166,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var activeMenu: NSMenu?
     private weak var activeCardItem: NSMenuItem?
     private weak var activeCardView: NSView?
+    private weak var serviceActionSeparator: NSMenuItem?
+    private weak var grokLoginItem: NSMenuItem?
+    private weak var grokTimerItem: NSMenuItem?
+    private weak var grokClearTimerItem: NSMenuItem?
+    private weak var claudeLoginItem: NSMenuItem?
+    private weak var kimiLoginItem: NSMenuItem?
+
+    init(settings: ServiceSettings = ServiceSettings()) {
+        self.initialSettings = settings
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.purgeLegacyCache()
@@ -234,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let faint = ink.withAlphaComponent(0.35)
         let groups = coordinator.barGroups(system: settings.showSystem ? system : nil, ink: ink, faint: faint)
         statusItem.button?.image = PixelFont.menuBarImage(groups)
+        syncServiceMenuItems()
 
         if let menu = activeMenu, let item = activeCardItem, let view = activeCardView {
             view.invalidateIntrinsicContentSize()
@@ -282,25 +296,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pickerItem.submenu = pickerSubmenu
         menu.addItem(pickerItem)
 
-        var addedServiceActions = false
-        func addServiceAction(_ item: NSMenuItem) {
-            if !addedServiceActions {
-                menu.addItem(.separator())
-                addedServiceActions = true
-            }
-            menu.addItem(item)
-        }
-        if settings.isEnabled(.grok) {
-            addServiceAction(action("Grok 로그인…", #selector(grokLogin)))
-            addServiceAction(action("Grok 리셋 타이머(수동)…", #selector(setGrokTimer)))
-            if GrokTimer.resetAt != nil { addServiceAction(action("Grok 타이머 해제", #selector(clearGrokTimer))) }
-        }
-        if settings.isEnabled(.claude) {
-            addServiceAction(action("Claude CLI 로그인…", #selector(claudeLogin)))
-        }
-        if settings.isEnabled(.kimi) {
-            addServiceAction(action("Kimi CLI 로그인…", #selector(kimiLogin)))
-        }
+        let sep = NSMenuItem.separator()
+        menu.addItem(sep)
+        serviceActionSeparator = sep
+
+        let gLogin = action("Grok 로그인…", #selector(grokLogin))
+        let gTimer = action("Grok 리셋 타이머(수동)…", #selector(setGrokTimer))
+        let gClear = action("Grok 타이머 해제", #selector(clearGrokTimer))
+        let cLogin = action("Claude CLI 로그인…", #selector(claudeLogin))
+        let kLogin = action("Kimi CLI 로그인…", #selector(kimiLogin))
+        for item in [gLogin, gTimer, gClear, cLogin, kLogin] { menu.addItem(item) }
+        grokLoginItem = gLogin
+        grokTimerItem = gTimer
+        grokClearTimerItem = gClear
+        claudeLoginItem = cLogin
+        kimiLoginItem = kLogin
+        syncServiceMenuItems()
 
         menu.addItem(.separator())
         let widget = action("화면 위젯으로도 표시", #selector(togglePanel), key: "w")
@@ -320,11 +331,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
     }
 
+    func syncServiceMenuItems() {
+        let settings = coordinator.settings
+        let grokOn = settings.isEnabled(.grok)
+        let claudeOn = settings.isEnabled(.claude)
+        let kimiOn = settings.isEnabled(.kimi)
+        grokLoginItem?.isHidden = !grokOn
+        grokTimerItem?.isHidden = !grokOn
+        grokClearTimerItem?.isHidden = !(grokOn && GrokTimer.resetAt != nil)
+        claudeLoginItem?.isHidden = !claudeOn
+        kimiLoginItem?.isHidden = !kimiOn
+        serviceActionSeparator?.isHidden = !(grokOn || claudeOn || kimiOn)
+    }
+
     func menuDidClose(_ menu: NSMenu) {
         if activeMenu === menu {
             activeMenu = nil
             activeCardItem = nil
             activeCardView = nil
+            serviceActionSeparator = nil
+            grokLoginItem = nil
+            grokTimerItem = nil
+            grokClearTimerItem = nil
+            claudeLoginItem = nil
+            kimiLoginItem = nil
         }
     }
 
